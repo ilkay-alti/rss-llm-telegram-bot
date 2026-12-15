@@ -20,12 +20,15 @@ flowchart TD
     FR["FreshRSS (Google Reader API)"] -->|"Okunmamış Öğeler + crawlTimeMsec"| SCH["Zamanlayıcı: Saatlik Yoklama & Günlük Görevler (APScheduler)"]
     CMD["Telegram Komutları (/tara, /kripto, /makro, /teknoloji, /arac)"] --> PIPE["İçerik Hattı (ContentPipeline)"]
     SCH --> PIPE
-    PIPE -->|"Yaş Filtresi & Tekilleştirme"| DB["SQLite Veritabanı (seen_articles, drafts, meta)"]
-    DB -->|"Yeni Aday Haberler"| LLM1["LLM Aşama 1: En Yüksek Etkileşimli Haber Seçimi"]
-    LLM1 --> LLM2["LLM Aşama 2: Türkçe Tweet / Araç / Flood Formatlama"]
+    PIPE -->|"Yaş Filtresi, Tekilleştirme & Çoklu Kaynak Kümeleme"| DB["SQLite Veritabanı (seen_articles, drafts + feedback, meta)"]
+    DB -->|"Yeni Adaylar + Geçmiş Tercihler"| LLM1["LLM Aşama 1: X Trend / Viral Haber Seçimi"]
+    LLM1 -->|"Kısa Özetse"| FETCH["URL Gövde Zenginleştirme (content_fetcher)"]
+    FETCH --> LLM2["LLM Aşama 2: A/B Çift Varyant & Flood Üretimi"]
+    LLM1 -->|"Yeterli Özetse"| LLM2
     LLM2 -->|"Taslak Kaydı"| DB
-    LLM2 -->|"Kopyala-Yapıştır Taslak + İlk Yorum Linki"| TG["Telegram Bot (Onay & Satır İçi Butonlar)"]
+    LLM2 -->|"A/B Kopyala-Yapıştır Taslak + İlk Yorum Linki"| TG["Telegram Bot (Onay & Satır İçi Butonlar)"]
     TG -->|"🔄 Yeniden Yaz (rw:) / 🧵 Flood Yap (th:)"| LLM2
+    TG -->|"👍 Beğendim / 👎 Beğenmedim (fb:)"| DB
     TG -->|"Manuel Kopyala-Yapıştır"| X["X (Twitter) Paylaşım"]
 ```
 
@@ -43,7 +46,10 @@ flowchart TD
 
 - **Saatlik Yeni Haber Yoklaması:** `crawlTimeMsec` zaman damgası üzerinden yalnızca son kontrolden sonra FreshRSS'e düşen yeni içerikleri tarar (`POLL_INTERVAL_MINUTES=60`); yeni haber yoksa sessiz kalır.
 - **Zamanlanmış Günlük Görevler:** `09:00`'da araç/açık kaynak (`4-Araclar`), `13:30` ve `20:30`'da ise haber kategorilerinden (`1-Kripto`, `2-Makro`, `3-AI-Yazilim`) otomatik taslak üretir.
-- **Kanca / Gövde / CTA Formatı:** Çeviri kokmayan, teknik terimlere hakim doğal Türkçe ile dikkat çekici açılış (hook), 2-3 kısa paragraf/madde gövde ve yorum tetikleyen kapanış üretir. Dış linkleri ana metinden temizleyip **İlk yorum linki** olarak ayırır.
+- **Çoklu Kaynak Trend Sinyali:** Aynı olayı işleyen farklı RSS kaynaklarını başlık benzerliğiyle kümeleyerek (`🔥 N kaynak`) hem LLM haber seçicisinde önceliklendirir hem de taslak başlığında vurgular.
+- **URL Gövde Zenginleştirme:** RSS özeti kısa kalan haberlerde (`ENRICH_MIN_SUMMARY_LEN`) makale adresinden ana gövdeyi (`src/content_fetcher.py`) çekip LLM'e derin bağlam sağlar.
+- **A/B Çift Varyant & Doğal Yazılımcı Üslubu:** Her haber için iki ayrı taslak üretir — **A · Kısa Hot Take** (≤280 karakter) ve **B · Uzun Analiz** (350–620 karakter). 5 döngüsel kanca açısı (`Hot Take`, `Ters Köşe`, `Gözden Kaçan`, `Kıyas`, `Öngörü`), kategoriye göre ton ayrımı (Makro/Kripto vs AI/Yazılım/Araçlar), olgusal doğruluk/yatırım tavsiyesi koruması ve yasaklı klişe filtresi uygular; dış linkleri **İlk yorum linki** olarak ayırır.
+- **Telegram Geri Bildirim Döngüsü (`👍` / `👎`):** Taslaklara verilen beğeni ve beğenmeme puanlarını SQLite'ta tutar; sonraki haber seçimini, tweet üretimini ve flood kalibrasyonunu otomatik iyileştirir.
 - **3-4 Tweetlik Flood Üretimi:** Tek bir buton dokunuşuyla mevcut taslağı `1/4`, `2/4` formatında numaralı tweet zincirine dönüştürür.
 - **Kaydetmelik Araç Formatı:** `4-Araclar` kategorisi için *"Ne işe yarar? / Neden önemli? / Kimler kullanmalı?"* yapısında yüksek bookmark potansiyelli taslaklar hazırlar.
 - **OpenAI Uyumlu Esnek LLM Katmanı:** OpenAI, Gemini OpenAI-compat, OpenRouter veya yerel LLM proxy'leri (`LLM_BASE_URL`) ile çalışır.
@@ -70,9 +76,11 @@ flowchart TD
 
 | Buton | Callback Öneki | İşlev |
 | :--- | :--- | :--- |
-| `🔄 Yeniden Yaz` | `rw:<draft_id>` | Kayıtlı orijinal haber bağlamını kullanarak farklı bir açı ve kanca (hook) ile mesajı günceller. |
+| `🔄 Yeniden Yaz` | `rw:<draft_id>` | Kayıtlı orijinal haber bağlamını kullanarak farklı bir açı ve kanca (hook) ile A/B varyantlarını yeniden üretir. |
 | `🧵 Flood Yap` | `th:<draft_id>` | Taslağı 3-4 tweetlik numaralı flood zincirine dönüştürüp yeni mesaj olarak gönderir. |
 | `🗑️ Sil` | `del` | İlgili taslak veya flood mesajını sohbetten siler. |
+| `👍 Beğendim` | `fb:<draft_id>:1` | Taslağı beğenilen örnek olarak SQLite'a kaydeder (tekrar basıldığında kaldırır) ve sonraki seçimleri/üslubu besler. |
+| `👎 Beğenmedim` | `fb:<draft_id>:-1` | Taslağı beğenilmeyen örnek olarak işaretler; LLM sonraki seçim ve yazımlarda bu tondan/gürültüden kaçınır. |
 
 ---
 
@@ -97,6 +105,7 @@ flowchart TD
 | `SELECT_TOP_N` | Hayır | `2` | `/tara` ve günlük haber görevlerinde seçilecek maksimum haber sayısı. |
 | `FETCH_LIMIT_PER_CATEGORY` | Hayır | `30` | Her FreshRSS kategorisinden tek seferde çekilecek okunmamış öğe limiti. |
 | `MAX_ARTICLE_AGE_HOURS` | Hayır | `48` | İşlenecek haberler için maksimum yaş sınırı (saat). |
+| `ENRICH_MIN_SUMMARY_LEN` | Hayır | `280` | RSS özeti bu karakterden kısaysa makale URL'sinden ana gövdeyi çeker (`0` devre dışı bırakır). |
 | `DB_PATH` | Hayır | `data/bot.db` | SQLite veritabanı dosya yolu. |
 | `LOG_LEVEL` | Hayır | `INFO` | Python log seviyesi (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
@@ -151,6 +160,7 @@ FreshRssTweetBot/
 └── src/
     ├── __init__.py
     ├── config.py
+    ├── content_fetcher.py
     ├── db.py
     ├── freshrss_client.py
     ├── llm_service.py

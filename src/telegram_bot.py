@@ -23,7 +23,7 @@ from telegram.ext import (
 from src.config import Settings
 from src.db import Database
 from src.freshrss_client import Article, FreshRSSClient
-from src.llm_service import LLMService
+from src.llm_service import LLMService, deserialize_variants
 from src.pipeline import ContentPipeline
 
 logger = logging.getLogger(__name__)
@@ -45,14 +45,20 @@ HELP_TEXT = (
 )
 
 
-def draft_keyboard(draft_id: int) -> InlineKeyboardMarkup:
+def draft_keyboard(draft_id: int, feedback: int = 0) -> InlineKeyboardMarkup:
+    like_label = "👍 Beğenildi ✅" if feedback == 1 else "👍 Beğendim"
+    dislike_label = "👎 Beğenilmedi ❌" if feedback == -1 else "👎 Beğenmedim"
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("🔄 Yeniden Yaz", callback_data=f"rw:{draft_id}"),
                 InlineKeyboardButton("🧵 Flood Yap", callback_data=f"th:{draft_id}"),
                 InlineKeyboardButton("🗑️ Sil", callback_data="del"),
-            ]
+            ],
+            [
+                InlineKeyboardButton(like_label, callback_data=f"fb:{draft_id}:1"),
+                InlineKeyboardButton(dislike_label, callback_data=f"fb:{draft_id}:-1"),
+            ],
         ]
     )
 
@@ -67,15 +73,39 @@ def format_draft(
     tweet_text: str,
     url: str,
     source: str = "",
+    trend_sources: int = 1,
 ) -> str:
+    variants = deserialize_variants(tweet_text)
     cat_esc = html.escape(category)
     source_part = f" · {html.escape(source)}" if source else ""
-    header = f"📰 <b>{cat_esc}</b>{source_part}\n<i>{html.escape(title)}</i>"
+    hook_part = f" · <code>{html.escape(variants.hook_style)}</code>" if variants.hook_style else ""
+    trend_part = f" · 🔥 {trend_sources} kaynak" if trend_sources >= 2 else ""
+    header = f"📰 <b>{cat_esc}</b>{source_part}{hook_part}{trend_part}\n<i>{html.escape(title)}</i>"
     footer = f"İlk yorum linki: {html.escape(url)}"
 
+    if variants.short and variants.long:
+        short_esc = html.escape(variants.short)
+        long_esc = html.escape(variants.long)
+        short_block = f"<b>A · Kısa Hot Take</b> ({len(variants.short)} krk)\n<pre>{short_esc}</pre>"
+        long_header = f"<b>B · Uzun Analiz</b> ({len(variants.long)} krk)\n"
+        overhead = (
+            len(header)
+            + len(short_block)
+            + len(long_header)
+            + len("<pre></pre>")
+            + len(footer)
+            + 8
+        )
+        max_long_esc = max(200, _MAX_TG_LEN - overhead)
+        if len(long_esc) > max_long_esc:
+            long_esc = long_esc[: max_long_esc - 3].rstrip() + "..."
+        long_block = f"{long_header}<pre>{long_esc}</pre>"
+        return f"{header}\n\n{short_block}\n\n{long_block}\n\n{footer}"
+
+    single_text = variants.long or variants.short
     overhead = len(header) + len(footer) + len("\n\n<pre></pre>\n\n")
     max_tweet_escaped = max(200, _MAX_TG_LEN - overhead)
-    tweet_esc = html.escape(tweet_text)
+    tweet_esc = html.escape(single_text)
     if len(tweet_esc) > max_tweet_escaped:
         tweet_esc = tweet_esc[: max_tweet_escaped - 3].rstrip() + "..."
 
@@ -118,6 +148,7 @@ async def send_drafts(
             tweet_text=tweet_text,
             url=article.url,
             source=article.source,
+            trend_sources=article.trend_sources,
         )
         await bot.send_message(
             chat_id=chat_id,
@@ -208,6 +239,7 @@ async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         last_scan = await db.get_meta("last_scan_at") or "Henüz yok"
         last_poll = await db.get_meta("last_poll_at") or "Henüz yok"
         seen_count = await db.count_seen()
+        liked_cnt, disliked_cnt = await db.count_feedback()
         freshrss_ok = await freshrss.check_connection()
         conn_icon = "✅ Bağlı" if freshrss_ok else "❌ Erişilemiyor"
 
@@ -224,6 +256,7 @@ async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"• <b>Son Tarama:</b> {html.escape(last_scan)}\n"
             f"• <b>Son Yeni Haber Kontrolü:</b> {html.escape(last_poll)}\n"
             f"• <b>İşlenen Haber:</b> {seen_count}\n"
+            f"• <b>Geri Bildirim:</b> 👍 {liked_cnt} / 👎 {disliked_cnt}\n"
             f"• <b>LLM Modeli:</b> <code>{html.escape(settings.llm_model)}</code>\n"
             f"• <b>Sonraki Görevler:</b> {html.escape(schedule_line)}"
         )
@@ -273,8 +306,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("Yeniden yazılıyor...")
         article = _article_from_draft(draft)
         try:
-            new_text = await llm.generate_tweet(article, variation=draft["draft_text"])
+            feedback_examples = await db.get_feedback_examples()
+            new_text = await llm.generate_tweet(
+                article,
+                variation=draft["draft_text"],
+                feedback_examples=feedback_examples,
+            )
             await db.update_draft_text(draft_id, new_text)
+            await db.set_draft_feedback(draft_id, 0)
             formatted = format_draft(
                 category=article.category,
                 title=article.title,
@@ -284,7 +323,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.edit_message_text(
                 text=formatted,
                 parse_mode=ParseMode.HTML,
-                reply_markup=draft_keyboard(draft_id),
+                reply_markup=draft_keyboard(draft_id, 0),
                 link_preview_options=_NO_PREVIEW,
             )
         except BadRequest as exc:
@@ -294,6 +333,42 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             logger.exception("Yeniden yazma hatası (draft_id=%s)", draft_id)
             if query.message:
                 await query.message.reply_text(f"⚠️ Yeniden yazılamadı: {exc}")
+        return
+
+    if data.startswith("fb:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            await query.answer("Geçersiz geri bildirim.", show_alert=True)
+            return
+        try:
+            draft_id = int(parts[1])
+            score = int(parts[2])
+            if score not in (1, -1):
+                raise ValueError
+        except ValueError:
+            await query.answer("Geçersiz geri bildirim.", show_alert=True)
+            return
+
+        draft = await db.get_draft(draft_id)
+        if not draft:
+            await query.answer("Taslak veritabanında bulunamadı.", show_alert=True)
+            return
+
+        current = int(draft.get("feedback") or 0)
+        new_score = 0 if current == score else score
+        await db.set_draft_feedback(draft_id, new_score)
+        try:
+            await query.edit_message_reply_markup(reply_markup=draft_keyboard(draft_id, new_score))
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                logger.warning("Buton güncelleme hatası: %s", exc)
+
+        if new_score == 1:
+            await query.answer("👍 Beğenildi olarak kaydedildi")
+        elif new_score == -1:
+            await query.answer("👎 Beğenilmedi olarak kaydedildi")
+        else:
+            await query.answer("Geri bildirim kaldırıldı")
         return
 
     if data.startswith("th:"):
@@ -311,7 +386,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("Flood hazırlanıyor...")
         article = _article_from_draft(draft)
         try:
-            tweets = await llm.generate_thread(article)
+            feedback_examples = await db.get_feedback_examples()
+            tweets = await llm.generate_thread(article, feedback_examples=feedback_examples)
             chunks = format_thread(article.category, article.title, tweets, article.url)
             if query.message:
                 for idx, chunk in enumerate(chunks):

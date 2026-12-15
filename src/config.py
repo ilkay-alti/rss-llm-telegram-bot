@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     select_top_n: int = 2
     fetch_limit_per_category: int = 30
     max_article_age_hours: int = 48
+    enrich_min_summary_len: int = 280
 
     db_path: str = "data/bot.db"
     log_level: str = "INFO"

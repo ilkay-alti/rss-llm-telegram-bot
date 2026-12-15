@@ -39,6 +39,7 @@ class Database:
                 original_summary TEXT NOT NULL,
                 article_url TEXT NOT NULL,
                 draft_text TEXT NOT NULL,
+                feedback INTEGER DEFAULT 0,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -48,6 +49,10 @@ class Database:
             );
             """
         )
+        async with self._conn.execute("PRAGMA table_info(drafts)") as cursor:
+            cols = {str(row["name"]) for row in await cursor.fetchall()}
+        if "feedback" not in cols:
+            await self._conn.execute("ALTER TABLE drafts ADD COLUMN feedback INTEGER DEFAULT 0")
         await self._conn.commit()
 
     async def filter_unseen(self, ids: list[str]) -> set[str]:
@@ -102,6 +107,59 @@ class Database:
             (draft_text, draft_id),
         )
         await self.conn.commit()
+
+    async def set_draft_feedback(self, draft_id: int, score: int) -> None:
+        normalized = 1 if score > 0 else (-1 if score < 0 else 0)
+        await self.conn.execute(
+            "UPDATE drafts SET feedback = ? WHERE id = ?",
+            (normalized, draft_id),
+        )
+        await self.conn.commit()
+
+    async def get_feedback_examples(
+        self,
+        limit_pos: int = 3,
+        limit_neg: int = 3,
+    ) -> dict[str, list[dict[str, Any]]]:
+        async with self.conn.execute(
+            """
+            SELECT id, category, original_title, draft_text
+            FROM drafts
+            WHERE feedback = 1
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit_pos,),
+        ) as cur_pos:
+            liked = [dict(row) for row in await cur_pos.fetchall()]
+
+        async with self.conn.execute(
+            """
+            SELECT id, category, original_title, draft_text
+            FROM drafts
+            WHERE feedback = -1
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit_neg,),
+        ) as cur_neg:
+            disliked = [dict(row) for row in await cur_neg.fetchall()]
+
+        return {"liked": liked, "disliked": disliked}
+
+    async def count_feedback(self) -> tuple[int, int]:
+        async with self.conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN feedback = 1 THEN 1 ELSE 0 END), 0) AS liked,
+                COALESCE(SUM(CASE WHEN feedback = -1 THEN 1 ELSE 0 END), 0) AS disliked
+            FROM drafts
+            """
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return 0, 0
+        return int(row["liked"]), int(row["disliked"])
 
     async def count_seen(self) -> int:
         async with self.conn.execute("SELECT COUNT(*) AS cnt FROM seen_articles") as cursor:

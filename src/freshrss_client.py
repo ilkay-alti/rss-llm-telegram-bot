@@ -30,6 +30,7 @@ class Article:
     published: datetime
     url: str
     crawled: datetime | None = None
+    trend_sources: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
