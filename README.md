@@ -115,7 +115,7 @@ flowchart TD
 
 ### 3. Yapılandırma ve Başlatma
 ```bash
-git clone https://github.com/<kullanici-adi>/FreshRssTweetBot.git
+git clone https://github.com/ilkay-alti/rss-llm-telegram-bot.git
 cd FreshRssTweetBot
 
 cp .env.example .env
