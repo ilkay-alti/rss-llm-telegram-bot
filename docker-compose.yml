@@ -1,0 +1,24 @@
+services:
+  freshrss-tweetbot:
+    build: .
+    container_name: freshrss-tweetbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Host ağı: sunucuda yayınlanan FreshRSS portuna (127.0.0.1:8082) ve yerel LLM proxy'sine erişim için.
+    network_mode: host
+    # Alternatif (network_mode: host ile birlikte kullanılamaz): harici FreshRSS ağına katılmak için:
+    # networks:
+    #   - freshrss_net
+
+# networks:
+#   freshrss_net:
+#     external: true
+#     name: freshrss_default
