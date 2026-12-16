@@ -41,6 +41,14 @@ BANNED_PHRASES: tuple[str, ...] = (
     "şunu unutmamak gerekir",
     "yeni bir dönem",
     "işin özüne bakarsak",
+    "sert bir tokat",
+    "asıl mesele",
+    "asıl olay",
+    "günün sonunda",
+    "ellerine sağlık",
+    "kış mevsimi",
+    "piyasanın pivot hayalleri",
+    "sahneye çıktı",
 )
 
 HOOK_STYLES: list[tuple[str, str, str]] = [
@@ -69,6 +77,12 @@ HOOK_STYLES: list[tuple[str, str, str]] = [
         "Öngörü",
         "6 ay–1 yıl sonrası için cesur ama mantıklı bir öngörüyle aç ('6 aya kalmaz herkes şunu fark edecek...').",
     ),
+    (
+        "discussion",
+        "Soru / Tartışma",
+        "insanların dayanamayıp yanıt (reply) yazacağı doğal, hafif kışkırtıcı bir soru veya fikir yoklamasıyla gir "
+        "('hala X kullanan ekip kaldı mı cidden', 'bunu bir tek ben mi abartılmış buluyorum').",
+    ),
 ]
 
 _PERSONA_RULES = (
@@ -80,6 +94,10 @@ _PERSONA_RULES = (
     "- Günlük Twitter Türkçesi kullan: küçük harfle başlamak serbest, kısa ve akıcı cümleler kur. "
     "Doğal oturduğunda hafif günlük ifadeler kullanabilirsin ('valla', 'abi', 'bence', 'açıkçası', 'cidden', 'düşünsene'); "
     "küfür/argo YOK, zorlama samimiyet YOK.\n"
+    "- 'X değil, asıl mesele Y' veya 'X dediğin ... değil, ...dır' gibi yapay karşıtlık kalıplarını KULLANMA.\n"
+    "- Zorlama metafor ve edebi benzetme yapma ('... gibi', 'sert bir tokat', 'kış mevsimi' vb. yok); düz, net, gerçek insan gibi konuş.\n"
+    "- Her tweeti 250 karaktere doldurmaya çalışma; bazen 70–140 karakterlik tek vurucu cümle çok daha doğal ve etkilidir. "
+    "Noktalamayı abartma, gerçek konuşma ritmini koru.\n"
     "- Olgusal Doğruluk: Yalnızca verilen haberdeki rakam, oran, fiyat ve tarihleri kullan; "
     "metinde geçmeyen sayısal veri/fiyat/tarih uydurma. Finansal haberlerde yatırım tavsiyesi (al/sat/hedef fiyat) verme.\n"
     "- Emoji hiç kullanma veya en fazla 1 tane.\n"
@@ -87,7 +105,14 @@ _PERSONA_RULES = (
     "- Ana metne KESİNLİKLE link/URL koyma.\n"
     "- ŞU KLIŞE / AI KOKAN İFADELER KESİNLİKLE YASAK: "
     + ", ".join(f"'{p}'" for p in BANNED_PHRASES)
-    + "."
+    + ".\n\n"
+    "Doğallık Örnekleri (Kötü AI üslubu vs Gerçek X kullanıcısı):\n"
+    "❌ \"Postgres 18'e io_uring gelmesi devrim niteliğinde; asıl mesele kodun bakım maliyeti. Peki siz ne düşünüyorsunuz?\"\n"
+    "✅ \"postgres 18'e sonunda io_uring gelmiş. yıllardır disk i/o için kernel ayarıyla uğraşıyorduk, şimdi bakalım prod'da debug işi nasıl sarpa saracak\"\n"
+    "❌ \"Fed'in faizi sabit tutması piyasanın hayallerine sert bir tokat oldu; enflasyon legacy bug gibi temizlenmiyor.\"\n"
+    "✅ \"fed yine şaşırtmadı, çekirdek enflasyon %2.8'de dururken hızlı indirim beklemek zaten fazla iyimserdi. tahviller anında tepki verdi\"\n"
+    "❌ \"Harika bir paylaşım, eline sağlık! Senior dediğin sadece syntax bilen değil, legacy kodda pişen insandır.\"\n"
+    "✅ \"3 yıl junior almayıp sonra 'piyasada senior yok' diye ağlayacak olan yine aynı şirketler\""
 )
 
 
@@ -96,6 +121,36 @@ class TweetVariants:
     short: str
     long: str
     hook_style: str = ""
+    quality_score: int | None = None
+
+
+@dataclass(slots=True)
+class ReplyPack:
+    reply_value: str
+    reply_sharp: str
+    quote_tweet: str
+
+
+def serialize_replies(pack: ReplyPack) -> str:
+    return json.dumps(asdict(pack), ensure_ascii=False)
+
+
+def deserialize_replies(raw: str) -> ReplyPack:
+    text = (raw or "").strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and (
+                "reply_value" in data or "reply_sharp" in data or "quote_tweet" in data
+            ):
+                return ReplyPack(
+                    reply_value=str(data.get("reply_value") or "").strip(),
+                    reply_sharp=str(data.get("reply_sharp") or "").strip(),
+                    quote_tweet=str(data.get("quote_tweet") or "").strip(),
+                )
+        except (ValueError, TypeError):
+            pass
+    return ReplyPack(reply_value=text, reply_sharp="", quote_tweet="")
 
 
 def serialize_variants(variants: TweetVariants) -> str:
@@ -108,10 +163,17 @@ def deserialize_variants(raw: str) -> TweetVariants:
         try:
             data = json.loads(text)
             if isinstance(data, dict) and ("short" in data or "long" in data):
+                raw_score = data.get("quality_score")
+                quality_score = (
+                    max(0, min(10, raw_score))
+                    if isinstance(raw_score, int) and not isinstance(raw_score, bool)
+                    else None
+                )
                 return TweetVariants(
                     short=str(data.get("short") or "").strip(),
                     long=str(data.get("long") or "").strip(),
                     hook_style=str(data.get("hook_style") or "").strip(),
+                    quality_score=quality_score,
                 )
         except (ValueError, TypeError):
             pass
@@ -210,6 +272,7 @@ class LLMService:
             "- Tartışma / Alıntı (Quote-Tweet) Potansiyeli: Büyük şirketlerin tartışmalı kararları, fiyatlandırma/lisans krizleri, büyük kesintiler, hack/güvenlik açıkları, Fed/SEC/regülasyon sürprizleri, sektörü ikiye bölen gelişmeler.\n"
             "- Somut Etki ve Rakam: Net benchmark sıçraması, ciddi maliyet düşüşü, güçlü ücretsiz/açık kaynak alternatif, büyük model veya araç lansmanı.\n"
             "- Gündem ve İlk Söyleyen Avantajı: Henüz taze ('published' yeni) olup birkaç saat içinde X'te herkesin konuşacağı kırılma haberleri.\n"
+            "- Türkiye X Gündemi: Türk teknoloji, yazılım, kripto ve ekonomi akışında bugün en çok etkileşim ve tartışma yaratacak yerel ve küresel gelişmelere öncelik ver.\n"
             "- Bookmark (Kaydetme) Değeri: Yazılımcının veya yatırımcının mutlaka kaydedeceği pratik açık kaynak araçlar ve teknik kırılımlar.\n"
             "- Kesin Eleme: Kuru kurumsal PR/ortaklık bültenlerini, clickbait fiyat tahminlerini ('BTC 1M$ mı oluyor?'), önemsiz minor/yama sürüm notlarını ve aynı olayı tekrarlayan kopya haberleri ele (aynı olaydan sadece en bilgi dolu tek kaynağı seç).\n"
             f"- Çeşitlilik: n >= 2 ise mümkün olduğunca farklı konulardan ve farklı açılardan seç; en güçlüden başlayarak sırala."
@@ -267,13 +330,13 @@ class LLMService:
         if is_tools:
             variant_spec = (
                 "İki ayrı varyant üret:\n"
-                "- 'short': KESİNLİKLE en fazla 260 karakter (280'i asla geçme). 'şöyle bir açık kaynak/araç denk geldi, şu derdi çözüyor, kaydet' tadında tek nefeste okunan vurucu paylaşım.\n"
+                "- 'short': 80–220 karakter (280'i asla geçme). Uzun olmak zorunda değil; 'şöyle bir açık kaynak/araç denk geldi, şu derdi çözüyor, kaydet' tadında tek vurucu cümle ya da iki kısa cümleyle anlık tepki ver.\n"
                 "- 'long': 350–620 karakter (650'yi aşma), 2-3 kısa paragraf. Makale/deneme gibi değil, günlük Twitter ritmiyle 'Kaydetmelik araç' formatında (ne işe yarar, hangi dertten kurtarır, kimler kullanmalı) yaz; klişe soruyla değil net bir yorumla bitir."
             )
         else:
             variant_spec = (
                 "İki ayrı varyant üret:\n"
-                "- 'short': KESİNLİKLE en fazla 260 karakter (280'i asla geçme). Haber özeti değil, direkt tepki/yorum olan tek nefeste okunan vurucu bir hot take.\n"
+                "- 'short': 80–220 karakter (280'i asla geçme). Uzun olmak zorunda değil; haber özeti değil, tek vurucu cümle ya da iki kısa cümleyle anlık tepki ver.\n"
                 "- 'long': 350–620 karakter (650'yi aşma), 2-3 kısa paragraf. Makale/deneme gibi değil, günlük Twitter ritmiyle yaz; teknik veya piyasa arka planını aç, klişe soru sormadan doğal veya sivri bir çıkarımla kapat."
             )
 
@@ -310,6 +373,34 @@ class LLMService:
             temp = min(1.15, temp + 0.15)
 
         raw = await self._chat(system, "\n".join(user_parts), temperature=temp)
+        variants = self._parse_variants_raw(raw, hook_label)
+
+        if self._settings.critic_enabled and (variants.short or variants.long):
+            score, critique = await self._critique_variants(article, variants)
+            if score < self._settings.critic_min_score and critique:
+                logger.info(
+                    "Critic revizyonu tetiklendi (skor=%d/%d): %s",
+                    score,
+                    self._settings.critic_min_score,
+                    critique,
+                )
+                rev_user = (
+                    "\n".join(user_parts)
+                    + f"\n\nÜretilen İlk Taslak:\nA (short): {variants.short}\nB (long): {variants.long}\n\n"
+                    f"Eleştirmen Puanı: {score}/10\nEleştirmen Notu: {critique}\n"
+                    "Yukarıdaki tüm eleştirileri gidererek A (short) ve B (long) varyantlarını aynı JSON formatında yeniden yaz."
+                )
+                try:
+                    revised_raw = await self._chat(system, rev_user, temperature=min(1.0, temp))
+                    variants = self._parse_variants_raw(revised_raw, hook_label)
+                    score, _ = await self._critique_variants(article, variants)
+                except LLMError as exc:
+                    logger.warning("Critic revizyon çağrısı başarısız, ilk taslak kullanılıyor: %s", exc)
+            variants.quality_score = score
+
+        return serialize_variants(variants)
+
+    def _parse_variants_raw(self, raw: str, hook_label: str) -> TweetVariants:
         short_text = ""
         long_text = ""
         try:
@@ -328,9 +419,62 @@ class LLMService:
             if len(short_text) > 320:
                 short_text = short_text[:277].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
 
-        return serialize_variants(
-            TweetVariants(short=short_text, long=long_text, hook_style=hook_label)
+        return TweetVariants(short=short_text, long=long_text, hook_style=hook_label)
+
+    async def _critique_variants(
+        self,
+        article: Article,
+        variants: TweetVariants,
+    ) -> tuple[int, str]:
+        system = (
+            "Sen acımasız bir Türkçe X (Twitter) İçerik Eleştirmeni ve Algoritma Uzmanısın. "
+            "Verilen A (short) ve B (long) tweet taslaklarını şu 4 ölçüte göre 0–10 arası puanla:\n"
+            "1. AI İzi ve Klişe Kontrolü: Yasaklı AI kalıpları, haber spikeri/bülten girişi, zorlama metaforlar "
+            "veya 'X değil, asıl mesele Y' kalıbı var mı?\n"
+            "2. Küçük Hesap Gerçekliği: Yazar ünlü/büyük bir hesap değilken bu tweet tek başına akışta durup okutuyor mu?\n"
+            "3. Mobil Okunabilirlik ve İlk 2 Satır Kancası (Dwell Time): A varyantı <= 280 karakter mi, B varyantı <= 650 karakter mi?\n"
+            "4. Etkileşim ve Olgusal Güvenlik: Yanıt/alıntı/bookmark potansiyeli yüksek mi, metinde link var mı, haber dışı sayı/yatırım tavsiyesi uydurulmuş mu?\n\n"
+            'SADECE şu anahtarlarla tek bir JSON objesi döndür (alt kırılım yapma): '
+            '{"score": 8, "critique": "kısa somut düzeltme notu"}'
         )
+        user = (
+            f"Kaynak Başlık: {article.title}\n"
+            f"Kategori: {article.category}\n"
+            f"A (short, {len(variants.short)} krk): {variants.short}\n"
+            f"B (long, {len(variants.long)} krk): {variants.long}"
+        )
+        raw = ""
+        try:
+            raw = await self._chat(system, user, temperature=0.2)
+            data = self._extract_json(raw)
+            if isinstance(data, dict):
+                score_val = next(
+                    (
+                        data[k]
+                        for k in ("score", "total_score", "overall_score", "puan")
+                        if k in data and data[k] is not None
+                    ),
+                    None,
+                )
+                if isinstance(score_val, (int, float)) and not isinstance(score_val, bool):
+                    parsed_score = int(round(score_val))
+                elif isinstance(score_val, str):
+                    m = re.search(r"\d+", score_val)
+                    if not m:
+                        raise ValueError(f"Sayısal skor bulunamadı: {score_val!r}")
+                    parsed_score = int(m.group(0))
+                else:
+                    raise ValueError(f"Eksik skor anahtarı: {list(data.keys())}")
+                score = max(0, min(10, parsed_score))
+                critique = str(data.get("critique") or data.get("not") or "").strip()
+                return score, critique
+        except Exception as exc:
+            logger.warning(
+                "Critic puanlaması başarısız, varsayılan skor dönülüyor: %s (raw=%r)",
+                exc,
+                raw[:200],
+            )
+        return self._settings.critic_min_score, ""
 
     async def generate_thread(
         self,
@@ -369,6 +513,115 @@ class LLMService:
         if not tweets:
             raise LLMError("Flood tweetleri ayrıştırılamadı.")
         return tweets
+
+    async def generate_replies(
+        self,
+        source_tweet: str,
+        variation: str | None = None,
+        feedback_examples: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> ReplyPack:
+        style_block = _format_style_calibration(feedback_examples)
+        system = (
+            f"{_PERSONA_RULES}\n\n"
+            "Görev: Takipçisi az/sıfır olan bir geliştiricinin X'te büyük/popüler hesapların tweetlerinin altına "
+            "hızlı ve yüksek etkileşimli yanıt veya alıntı (quote) yazmasına yardım et.\n"
+            "Yanıt Kuralları:\n"
+            "- Boş yalakalık ('harika paylaşım', 'eline sağlık', 'çok doğru abi', 'teşekkürler') KESİNLİKLE YASAK.\n"
+            "- Amaç: Orijinal tweeti atan büyük hesabın takipçilerinin dikkatini çekip beğeni ve profil ziyareti almak.\n"
+            "- Her seçenek doğal Türkçe, kısa, akıcı ve kendi başına değer katan bir yorum olsun.\n"
+            "- Üç farklı seçenek üret:\n"
+            "  1) 'reply_value' (en fazla 240 karakter): Orijinal tweetin üstüne somut teknik/piyasa katkısı veya gözden kaçan kritik detay ekleyen zeki yanıt.\n"
+            "  2) 'reply_sharp' (40–120 karakter): Tek satırlık çok kısa, zekice veya hafif ironik doğal tepki (büyük hesapların altında en çok beğeni alan kısa format).\n"
+            "  3) 'quote_tweet' (en fazla 260 karakter): Kendi profilinde tek başına okunduğunda anlamlı olan, tartışma başlatan alıntı tweet yorumu.\n"
+            f"{style_block}\n\n"
+            'SADECE şu JSON formatında yanıt ver (başka açıklama ekleme): '
+            '{"reply_value": "...", "reply_sharp": "...", "quote_tweet": "..."}'
+        )
+
+        user_parts = [f"Hedef Tweet:\n{source_tweet.strip()}"]
+        temp = self._settings.llm_temperature
+        if variation:
+            prev = deserialize_replies(variation)
+            prev_text = "\n".join(
+                p for p in (prev.reply_value, prev.reply_sharp, prev.quote_tweet) if p
+            ) or variation
+            user_parts.append(
+                f"Önceki taslaklar:\n{prev_text}\n\n"
+                "Lütfen tamamen farklı açılardan, farklı kelimelerle yeni 3 seçenek üret."
+            )
+            temp = min(1.15, temp + 0.15)
+
+        raw = await self._chat(system, "\n".join(user_parts), temperature=temp)
+        reply_value = ""
+        reply_sharp = ""
+        quote_tweet = ""
+        try:
+            data = self._extract_json(raw)
+            if isinstance(data, dict):
+                reply_value = self._clean_tweet(str(data.get("reply_value") or ""))
+                reply_sharp = self._clean_tweet(str(data.get("reply_sharp") or ""))
+                quote_tweet = self._clean_tweet(str(data.get("quote_tweet") or ""))
+        except Exception as exc:
+            logger.warning("Yanıt JSON ayrıştırılamadı, düz metne düşülüyor: %s", exc)
+
+        if not (reply_value or reply_sharp or quote_tweet):
+            reply_value = self._clean_tweet(raw)[:240]
+
+        return ReplyPack(
+            reply_value=reply_value,
+            reply_sharp=reply_sharp,
+            quote_tweet=quote_tweet,
+        )
+
+    async def generate_thought(
+        self,
+        raw_idea: str,
+        variation: str | None = None,
+        feedback_examples: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> str:
+        style_block = _format_style_calibration(feedback_examples)
+        system = (
+            f"{_PERSONA_RULES}\n\n"
+            "Görev: Kullanıcının aklına gelen ham fikir veya günlük gözlemi X (Twitter) için iki doğal taslağa dönüştür.\n"
+            "- 'short': 70–200 karakter (280'i asla geçme). Ham fikrin ruhunu bozmayan, tek nefeste okunan keskin ve doğal tek satır / iki kısa cümle.\n"
+            "- 'long': 260–520 karakter. Aynı fikri 2 kısa paragrafta biraz daha açan, insanların yanıt vermesini tetikleyen ama klişesiz doğal paylaşım.\n"
+            f"{style_block}\n\n"
+            'SADECE şu JSON formatında yanıt ver (başka açıklama ekleme): {"short": "...", "long": "..."}'
+        )
+
+        user_parts = [f"Ham Fikir:\n{raw_idea.strip()}"]
+        temp = self._settings.llm_temperature
+        if variation:
+            prev = deserialize_variants(variation)
+            prev_text = "\n".join(p for p in (prev.short, prev.long) if p) or variation
+            user_parts.append(
+                f"Önceki taslaklar:\n{prev_text}\n\n"
+                "Lütfen aynı fikri tamamen farklı bir açı ve cümle ritmiyle yeniden yaz."
+            )
+            temp = min(1.15, temp + 0.15)
+
+        raw = await self._chat(system, "\n".join(user_parts), temperature=temp)
+        short_text = ""
+        long_text = ""
+        try:
+            data = self._extract_json(raw)
+            if isinstance(data, dict):
+                short_text = self._clean_tweet(str(data.get("short") or ""))
+                long_text = self._clean_tweet(str(data.get("long") or ""))
+        except Exception as exc:
+            logger.warning("Fikir varyant JSON ayrıştırılamadı, tek metne düşülüyor: %s", exc)
+
+        if not short_text and not long_text:
+            long_text = self._clean_tweet(raw)
+
+        if len(short_text) > 280:
+            logger.warning("Kısa fikir varyantı 280 karakteri aştı (%d krk).", len(short_text))
+            if len(short_text) > 320:
+                short_text = short_text[:277].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
+
+        return serialize_variants(
+            TweetVariants(short=short_text, long=long_text, hook_style="Kişisel Fikir")
+        )
 
     def _parse_thread(self, raw: str) -> list[str]:
         items: list[str] = []

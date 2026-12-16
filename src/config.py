@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     fetch_limit_per_category: int = 30
     max_article_age_hours: int = 48
     enrich_min_summary_len: int = 280
+    topic_cooldown_hours: int = 24
+    critic_enabled: bool = True
+    critic_min_score: int = 8
 
     db_path: str = "data/bot.db"
     log_level: str = "INFO"

@@ -151,6 +151,9 @@ async def on_startup(app: Application) -> None:
                 BotCommand("makro", "Makro kategorisinden 1 taslak"),
                 BotCommand("teknoloji", "AI/Yazılım kategorisinden 1 taslak"),
                 BotCommand("arac", "Araçlar kategorisinden 1 taslak"),
+                BotCommand("yanit", "Tweet için yanıt ve alıntı taslağı üret"),
+                BotCommand("fikir", "Ham fikrinden doğal X tweet taslakları üret"),
+                BotCommand("iptal", "Bekleyen yanıt/fikir girişini iptal et"),
                 BotCommand("durum", "Bot ve FreshRSS durumunu göster"),
                 BotCommand("yardim", "Komut listesini göster"),
             ]

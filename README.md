@@ -18,17 +18,21 @@ X API gerektirmez; tüm taslaklar tek tıkla kopyalanabilir kod blokları ve ilk
 ```mermaid
 flowchart TD
     FR["FreshRSS (Google Reader API)"] -->|"Okunmamış Öğeler + crawlTimeMsec"| SCH["Zamanlayıcı: Saatlik Yoklama & Günlük Görevler (APScheduler)"]
-    CMD["Telegram Komutları (/tara, /kripto, /makro, /teknoloji, /arac)"] --> PIPE["İçerik Hattı (ContentPipeline)"]
+    CMD["Telegram Haber Komutları (/tara, /kripto, /makro, /teknoloji, /arac)"] --> PIPE["İçerik Hattı (ContentPipeline)"]
     SCH --> PIPE
-    PIPE -->|"Yaş Filtresi, Tekilleştirme & Çoklu Kaynak Kümeleme"| DB["SQLite Veritabanı (seen_articles, drafts + feedback, meta)"]
-    DB -->|"Yeni Adaylar + Geçmiş Tercihler"| LLM1["LLM Aşama 1: X Trend / Viral Haber Seçimi"]
-    LLM1 -->|"Kısa Özetse"| FETCH["URL Gövde Zenginleştirme (content_fetcher)"]
-    FETCH --> LLM2["LLM Aşama 2: A/B Çift Varyant & Flood Üretimi"]
-    LLM1 -->|"Yeterli Özetse"| LLM2
-    LLM2 -->|"Taslak Kaydı"| DB
-    LLM2 -->|"A/B Kopyala-Yapıştır Taslak + İlk Yorum Linki"| TG["Telegram Bot (Onay & Satır İçi Butonlar)"]
-    TG -->|"🔄 Yeniden Yaz (rw:) / 🧵 Flood Yap (th:)"| LLM2
-    TG -->|"👍 Beğendim / 👎 Beğenmedim (fb:)"| DB
+    PIPE -->|"Yaş Filtresi, Çoklu Kaynak Kümeleme & 24s Tekrar Koruması"| DB["SQLite (seen_articles, 24s Konu Koruması, drafts + feedback + image_url, meta)"]
+    DB -->|"Yeni Adaylar + Geçmiş Tercihler"| LLM1["LLM Aşama 1: X Trend / Türkiye Gündemi Seçimi"]
+    LLM1 --> FETCH["Gövde & og:image Zenginleştirme (content_fetcher)"]
+    FETCH --> LLM2["LLM Aşama 2: A/B Çift Varyant Üretimi"]
+    LLM2 --> CRITIC["LLM Aşama 3: Eleştirmen (Producer-Critic ⭐ /10)"]
+    CRITIC -->|"< 8/10 -> Otomatik Revizyon"| LLM2
+    CRITIC -->|">= 8/10 -> Taslak Kaydı"| DB
+    CRITIC -->|"A/B Taslak + İlk Yorum Linki + Görsel"| TG["Telegram Bot (Onay & Satır İçi Butonlar)"]
+    CMD2["Telegram Etkileşim Komutları (/yanit + X oEmbed, /fikir)"] --> LLM3["LLM Yanıt / Fikir Üretimi"]
+    LLM3 -->|"Taslak Kaydı"| DB
+    LLM3 --> TG
+    TG -->|"🔄 Yeniden Yaz/Üret (rw:, ry:, rf:) / 🧵 Flood (th:)"| LLM2
+    TG -->|"👍/👎 Geri Bildirim (fb:)"| DB
     TG -->|"Manuel Kopyala-Yapıştır"| X["X (Twitter) Paylaşım"]
 ```
 
@@ -47,8 +51,12 @@ flowchart TD
 - **Saatlik Yeni Haber Yoklaması:** `crawlTimeMsec` zaman damgası üzerinden yalnızca son kontrolden sonra FreshRSS'e düşen yeni içerikleri tarar (`POLL_INTERVAL_MINUTES=60`); yeni haber yoksa sessiz kalır.
 - **Zamanlanmış Günlük Görevler:** `09:00`'da araç/açık kaynak (`4-Araclar`), `13:30` ve `20:30`'da ise haber kategorilerinden (`1-Kripto`, `2-Makro`, `3-AI-Yazilim`) otomatik taslak üretir.
 - **Çoklu Kaynak Trend Sinyali:** Aynı olayı işleyen farklı RSS kaynaklarını başlık benzerliğiyle kümeleyerek (`🔥 N kaynak`) hem LLM haber seçicisinde önceliklendirir hem de taslak başlığında vurgular.
-- **URL Gövde Zenginleştirme:** RSS özeti kısa kalan haberlerde (`ENRICH_MIN_SUMMARY_LEN`) makale adresinden ana gövdeyi (`src/content_fetcher.py`) çekip LLM'e derin bağlam sağlar.
-- **A/B Çift Varyant & Doğal Yazılımcı Üslubu:** Her haber için iki ayrı taslak üretir — **A · Kısa Hot Take** (≤280 karakter) ve **B · Uzun Analiz** (350–620 karakter). 5 döngüsel kanca açısı (`Hot Take`, `Ters Köşe`, `Gözden Kaçan`, `Kıyas`, `Öngörü`), kategoriye göre ton ayrımı (Makro/Kripto vs AI/Yazılım/Araçlar), olgusal doğruluk/yatırım tavsiyesi koruması ve yasaklı klişe filtresi uygular; dış linkleri **İlk yorum linki** olarak ayırır.
+- **24 Saatlik Konu Tekrar Koruması:** Son 24 saatte taslağı üretilen bir haberle aynı olayı işleyen farklı kaynak URL'lerini başlık benzerliğiyle otomatik eler (`TOPIC_COOLDOWN_HOURS=24`).
+- **URL Gövde ve Görsel Zenginleştirme:** RSS özeti kısa kalan haberlerde (`ENRICH_MIN_SUMMARY_LEN`) makale adresinden ana gövdeyi ve temiz `og:image` bağlantısını (`src/content_fetcher.py`) çekip taslağa ekler.
+- **Üretici–Eleştirmen (Producer–Critic) Kalite Kontrolü:** Üretilen her taslak ikinci bir LLM eleştirmeni tarafından 0–10 puanlanır (`⭐ X/10`); `CRITIC_MIN_SCORE` (`8`) altında kalan taslaklar otomatik 1 tur revizyondan geçirilir.
+- **A/B Çift Varyant & Doğal Yazılımcı Üslubu:** Her haber için iki ayrı taslak üretir — **A · Kısa Hot Take** (80–220 karakter esnekliği, ≤280) ve **B · Uzun Analiz** (350–620 karakter). 6 döngüsel kanca açısı (`Hot Take`, `Ters Köşe`, `Gözden Kaçan`, `Kıyas`, `Öngörü`, `Soru / Tartışma`), kategoriye göre ton ayrımı (Makro/Kripto vs AI/Yazılım/Araçlar), Anti-AI kontrast örnekleri, olgusal doğruluk/yatırım tavsiyesi koruması ve genişletilmiş yasaklı klişe filtresi uygular; dış linkleri **İlk yorum linki** olarak ayırır.
+- **Yanıt & Alıntı Asistanı (`/yanit`):** Resmi X oEmbed üzerinden paylaşılan tweet linkini okuyarak (veya doğrudan yapıştırılan tweet metniyle) boş övgü içermeyen 2 yanıt ve 1 alıntı tweet taslağı üretir.
+- **Kişisel Fikir Asistanı (`/fikir`):** Haber akışından bağımsız olarak aklına gelen ham bir fikri veya günlük gözlemi senin üslubunda 2 doğal X taslağına (kısa tek satır + kısa yorum) dönüştürür.
 - **Telegram Geri Bildirim Döngüsü (`👍` / `👎`):** Taslaklara verilen beğeni ve beğenmeme puanlarını SQLite'ta tutar; sonraki haber seçimini, tweet üretimini ve flood kalibrasyonunu otomatik iyileştirir.
 - **3-4 Tweetlik Flood Üretimi:** Tek bir buton dokunuşuyla mevcut taslağı `1/4`, `2/4` formatında numaralı tweet zincirine dönüştürür.
 - **Kaydetmelik Araç Formatı:** `4-Araclar` kategorisi için *"Ne işe yarar? / Neden önemli? / Kimler kullanmalı?"* yapısında yüksek bookmark potansiyelli taslaklar hazırlar.
@@ -70,6 +78,9 @@ flowchart TD
 | `/makro` | Yalnızca Makro Finans kategorisinden (`categories[1]`) anlık 1 taslak üretir. |
 | `/teknoloji` | Yalnızca AI / Yazılım kategorisinden (`categories[2]`) anlık 1 taslak üretir. |
 | `/arac` | Yalnızca Araçlar kategorisinden (`categories[3]`) kaydetmelik 1 taslak üretir. |
+| `/yanit` | Verilen tweet metni veya X linki için 2 yanıt + 1 alıntı tweet taslağı üretir. |
+| `/fikir` | Ham fikrini veya günlük gözlemini 2 doğal X tweet taslağına çevirir. |
+| `/iptal` | `/yanit` veya `/fikir` için bekleyen metin girişini iptal eder. |
 | `/durum` | FreshRSS bağlantı durumu, son tarama/yoklama zamanı, DB sayacı ve sıradaki görevleri gösterir. |
 
 ### Satır İçi Butonlar (Inline Keyboard)
@@ -77,6 +88,7 @@ flowchart TD
 | Buton | Callback Öneki | İşlev |
 | :--- | :--- | :--- |
 | `🔄 Yeniden Yaz` | `rw:<draft_id>` | Kayıtlı orijinal haber bağlamını kullanarak farklı bir açı ve kanca (hook) ile A/B varyantlarını yeniden üretir. |
+| `🔄 Yeniden Üret` | `ry:<draft_id>` / `rf:<draft_id>` | `/yanit` veya `/fikir` modunda kaydedilen girdi için yeni taslaklar üretir. |
 | `🧵 Flood Yap` | `th:<draft_id>` | Taslağı 3-4 tweetlik numaralı flood zincirine dönüştürüp yeni mesaj olarak gönderir. |
 | `🗑️ Sil` | `del` | İlgili taslak veya flood mesajını sohbetten siler. |
 | `👍 Beğendim` | `fb:<draft_id>:1` | Taslağı beğenilen örnek olarak SQLite'a kaydeder (tekrar basıldığında kaldırır) ve sonraki seçimleri/üslubu besler. |
@@ -95,7 +107,7 @@ flowchart TD
 | `LLM_BASE_URL` | Hayır | `https://api.openai.com/v1` | OpenAI uyumlu API taban URL'i (OpenAI, Gemini, OpenRouter veya yerel proxy). |
 | `LLM_API_KEY` | Evet | — | LLM sağlayıcı API anahtarı. |
 | `LLM_MODEL` | Hayır | `gpt-4o-mini` | Kullanılacak sohbet tamamlama modeli kimliği. |
-| `LLM_TEMPERATURE` | Hayır | `0.8` | Tweet üretim yaratıcılık değeri (`Yeniden Yaz` işleminde `+0.2` artırılır). |
+| `LLM_TEMPERATURE` | Hayır | `0.8` | Tweet üretim yaratıcılık değeri (`Yeniden Yaz`/`Üret` işleminde `+0.15` artırılır). |
 | `TELEGRAM_BOT_TOKEN` | Evet | — | `@BotFather` üzerinden alınan Telegram bot token'ı. |
 | `TELEGRAM_ALLOWED_USER_ID` | Evet | — | Bota erişim izni verilen tek Telegram kullanıcı ID'si. |
 | `TZ` | Hayır | `Europe/Istanbul` | Zamanlayıcı ve log saat dilimi. |
@@ -106,6 +118,9 @@ flowchart TD
 | `FETCH_LIMIT_PER_CATEGORY` | Hayır | `30` | Her FreshRSS kategorisinden tek seferde çekilecek okunmamış öğe limiti. |
 | `MAX_ARTICLE_AGE_HOURS` | Hayır | `48` | İşlenecek haberler için maksimum yaş sınırı (saat). |
 | `ENRICH_MIN_SUMMARY_LEN` | Hayır | `280` | RSS özeti bu karakterden kısaysa makale URL'sinden ana gövdeyi çeker (`0` devre dışı bırakır). |
+| `TOPIC_COOLDOWN_HOURS` | Hayır | `24` | Aynı konunun farklı kaynaklardan tekrar taslaklaşmasını engelleyen soğuma süresi (saat, `0` kapalı). |
+| `CRITIC_ENABLED` | Hayır | `true` | Üretilen taslaklar için otomatik eleştirmen (Producer–Critic) kalite kontrolünü açar/kapatır. |
+| `CRITIC_MIN_SCORE` | Hayır | `8` | Bu puanın altındaki taslaklar eleştirmen notuyla otomatik revizyona girer (`0`–`10`). |
 | `DB_PATH` | Hayır | `data/bot.db` | SQLite veritabanı dosya yolu. |
 | `LOG_LEVEL` | Hayır | `INFO` | Python log seviyesi (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 

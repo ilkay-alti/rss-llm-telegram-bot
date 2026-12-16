@@ -40,6 +40,7 @@ class Database:
                 article_url TEXT NOT NULL,
                 draft_text TEXT NOT NULL,
                 feedback INTEGER DEFAULT 0,
+                image_url TEXT DEFAULT '',
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -53,6 +54,8 @@ class Database:
             cols = {str(row["name"]) for row in await cursor.fetchall()}
         if "feedback" not in cols:
             await self._conn.execute("ALTER TABLE drafts ADD COLUMN feedback INTEGER DEFAULT 0")
+        if "image_url" not in cols:
+            await self._conn.execute("ALTER TABLE drafts ADD COLUMN image_url TEXT DEFAULT ''")
         await self._conn.commit()
 
     async def filter_unseen(self, ids: list[str]) -> set[str]:
@@ -81,8 +84,8 @@ class Database:
         cursor = await self.conn.execute(
             """
             INSERT INTO drafts (
-                article_id, category, original_title, original_summary, article_url, draft_text
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                article_id, category, original_title, original_summary, article_url, draft_text, image_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 article.id,
@@ -91,10 +94,21 @@ class Database:
                 article.summary,
                 article.url,
                 draft_text,
+                article.image_url,
             ),
         )
         await self.conn.commit()
         return int(cursor.lastrowid or 0)
+
+    async def get_recent_seen_titles(self, hours: int = 24) -> list[str]:
+        if hours <= 0:
+            return []
+        async with self.conn.execute(
+            "SELECT title FROM seen_articles WHERE created_at >= datetime('now', ?)",
+            (f"-{hours} hours",),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [str(row["title"]) for row in rows if row["title"]]
 
     async def get_draft(self, draft_id: int) -> dict[str, Any] | None:
         async with self.conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)) as cursor:

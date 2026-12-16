@@ -30,6 +30,16 @@ def _title_tokens(title: str) -> set[str]:
     }
 
 
+def is_same_topic(tokens_a: set[str], tokens_b: set[str]) -> bool:
+    if not tokens_a or not tokens_b:
+        return False
+    inter = len(tokens_a & tokens_b)
+    if inter < 2:
+        return False
+    ratio = inter / len(tokens_a | tokens_b)
+    return (inter >= 3 and ratio >= 0.28) or ratio >= 0.40
+
+
 def compute_trend_clusters(articles: list[Article]) -> dict[str, int]:
     n = len(articles)
     if n == 0:
@@ -54,14 +64,9 @@ def compute_trend_clusters(articles: list[Article]) -> dict[str, int]:
         if not tokens[i]:
             continue
         for j in range(i + 1, n):
-            if not tokens[j] or sources[i] == sources[j]:
+            if sources[i] == sources[j]:
                 continue
-            inter = len(tokens[i] & tokens[j])
-            if inter < 2:
-                continue
-            union_sz = len(tokens[i] | tokens[j])
-            ratio = inter / union_sz
-            if (inter >= 3 and ratio >= 0.28) or ratio >= 0.40:
+            if is_same_topic(tokens[i], tokens[j]):
                 union(i, j)
 
     groups: dict[int, list[int]] = {}
@@ -132,11 +137,34 @@ class ContentPipeline:
                 return []
 
             cluster_counts = compute_trend_clusters(list(deduped.values()))
+            recent_token_sets: list[set[str]] = []
+            if self._settings.topic_cooldown_hours > 0:
+                recent_titles = await self._db.get_recent_seen_titles(
+                    self._settings.topic_cooldown_hours
+                )
+                recent_token_sets = [
+                    toks for t in recent_titles if (toks := _title_tokens(t))
+                ]
+
             candidates: list[Article] = []
             for art_id, art in deduped.items():
-                if art_id in unseen_ids:
-                    art.trend_sources = cluster_counts.get(art_id, 1)
-                    candidates.append(art)
+                if art_id not in unseen_ids:
+                    continue
+                art_tokens = _title_tokens(art.title)
+                if recent_token_sets and any(
+                    is_same_topic(art_tokens, rt) for rt in recent_token_sets
+                ):
+                    logger.info(
+                        "Konu tekrarı elendi (son %ds): %s",
+                        self._settings.topic_cooldown_hours,
+                        art.title,
+                    )
+                    continue
+                art.trend_sources = cluster_counts.get(art_id, 1)
+                candidates.append(art)
+
+            if not candidates:
+                return []
 
             feedback_examples = await self._db.get_feedback_examples()
             selected = await self._llm.select_top_articles(
@@ -145,11 +173,19 @@ class ContentPipeline:
                 feedback_examples=feedback_examples,
             )
             results: list[tuple[int, Article, str]] = []
+            batch_token_sets: list[set[str]] = []
             for article in selected:
+                art_tokens = _title_tokens(article.title)
+                if batch_token_sets and any(
+                    is_same_topic(art_tokens, bt) for bt in batch_token_sets
+                ):
+                    logger.info("Aynı turda konu tekrarı atlandı: %s", article.title)
+                    continue
                 try:
                     article = await enrich_article_summary(
                         article,
                         min_len=self._settings.enrich_min_summary_len,
+                        fetch_image=True,
                     )
                     tweet_text = await self._llm.generate_tweet(
                         article,
@@ -157,6 +193,8 @@ class ContentPipeline:
                     )
                     draft_id = await self._db.save_draft(article, tweet_text)
                     await self._db.mark_seen(article)
+                    if art_tokens:
+                        batch_token_sets.append(art_tokens)
                     results.append((draft_id, article, tweet_text))
                 except LLMError as exc:
                     logger.error("Taslak üretilemedi (%s): %s", article.title, exc)

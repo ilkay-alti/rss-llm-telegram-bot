@@ -17,13 +17,20 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
 
 from src.config import Settings
+from src.content_fetcher import fetch_tweet_text_oembed, is_tweet_url
 from src.db import Database
 from src.freshrss_client import Article, FreshRSSClient
-from src.llm_service import LLMService, deserialize_variants
+from src.llm_service import (
+    LLMService,
+    ReplyPack,
+    deserialize_variants,
+    serialize_replies,
+)
 from src.pipeline import ContentPipeline
 
 logger = logging.getLogger(__name__)
@@ -39,6 +46,8 @@ HELP_TEXT = (
     "/makro — Makro finans kategorisinden 1 taslak\n"
     "/teknoloji — AI / Yazılım kategorisinden 1 taslak\n"
     "/arac — Araçlar kategorisinden kaydetmelik 1 taslak\n"
+    "/yanit — Bir tweet veya X linki için yanıt & alıntı taslakları üretir\n"
+    "/fikir — Ham fikrini veya gözlemini doğal X taslaklarına çevirir\n"
     "/durum — Son tarama, DB ve FreshRSS bağlantı durumu\n"
     "/yardim — Bu yardım mesajını gösterir\n\n"
     "<i>Yeni haberler periyodik olarak otomatik kontrol edilir.</i>"
@@ -67,6 +76,84 @@ def delete_only_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("🗑️ Sil", callback_data="del")]])
 
 
+def reply_keyboard(draft_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Yeniden Üret", callback_data=f"ry:{draft_id}"),
+                InlineKeyboardButton("🗑️ Sil", callback_data="del"),
+            ]
+        ]
+    )
+
+
+def thought_keyboard(draft_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Yeniden Üret", callback_data=f"rf:{draft_id}"),
+                InlineKeyboardButton("🗑️ Sil", callback_data="del"),
+            ]
+        ]
+    )
+
+
+def format_thought(raw_idea: str, serialized_text: str) -> str:
+    variants = deserialize_variants(serialized_text)
+    idea_clean = raw_idea.strip().replace("\n", " ")
+    if len(idea_clean) > 140:
+        idea_clean = idea_clean[:137].rstrip() + "..."
+    header = f"💡 <b>Kişisel Fikir Taslakları</b>\n<i>{html.escape(idea_clean)}</i>"
+
+    sections: list[str] = []
+    if variants.short:
+        sections.append(
+            f"<b>A · Kısa Tek Satır</b> ({len(variants.short)} krk)\n"
+            f"<pre>{html.escape(variants.short)}</pre>"
+        )
+    if variants.long:
+        sections.append(
+            f"<b>B · Kısa Yorum</b> ({len(variants.long)} krk)\n"
+            f"<pre>{html.escape(variants.long)}</pre>"
+        )
+
+    body = "\n\n".join(sections)
+    full = f"{header}\n\n{body}" if body else header
+    if len(full) > _MAX_TG_LEN:
+        full = full[: _MAX_TG_LEN - 3].rstrip() + "..."
+    return full
+
+
+def format_replies(source_preview: str, pack: ReplyPack) -> str:
+    preview_clean = source_preview.strip().replace("\n", " ")
+    if len(preview_clean) > 160:
+        preview_clean = preview_clean[:157].rstrip() + "..."
+    header = f"💬 <b>Yanıt / Alıntı Taslakları</b>\n<i>{html.escape(preview_clean)}</i>"
+
+    sections: list[str] = []
+    if pack.reply_value:
+        sections.append(
+            f"<b>1 · Katkı / Teknik Yanıt</b> ({len(pack.reply_value)} krk)\n"
+            f"<pre>{html.escape(pack.reply_value)}</pre>"
+        )
+    if pack.reply_sharp:
+        sections.append(
+            f"<b>2 · Keskin / Ters Köşe Yanıt</b> ({len(pack.reply_sharp)} krk)\n"
+            f"<pre>{html.escape(pack.reply_sharp)}</pre>"
+        )
+    if pack.quote_tweet:
+        sections.append(
+            f"<b>3 · Alıntı (Quote) Tweet</b> ({len(pack.quote_tweet)} krk)\n"
+            f"<pre>{html.escape(pack.quote_tweet)}</pre>"
+        )
+
+    body = "\n\n".join(sections)
+    full = f"{header}\n\n{body}" if body else header
+    if len(full) > _MAX_TG_LEN:
+        full = full[: _MAX_TG_LEN - 3].rstrip() + "..."
+    return full
+
+
 def format_draft(
     category: str,
     title: str,
@@ -74,14 +161,21 @@ def format_draft(
     url: str,
     source: str = "",
     trend_sources: int = 1,
+    image_url: str = "",
 ) -> str:
     variants = deserialize_variants(tweet_text)
     cat_esc = html.escape(category)
     source_part = f" · {html.escape(source)}" if source else ""
     hook_part = f" · <code>{html.escape(variants.hook_style)}</code>" if variants.hook_style else ""
     trend_part = f" · 🔥 {trend_sources} kaynak" if trend_sources >= 2 else ""
-    header = f"📰 <b>{cat_esc}</b>{source_part}{hook_part}{trend_part}\n<i>{html.escape(title)}</i>"
+    score_part = f" · ⭐ {variants.quality_score}/10" if variants.quality_score is not None else ""
+    header = (
+        f"📰 <b>{cat_esc}</b>{source_part}{hook_part}{trend_part}{score_part}\n"
+        f"<i>{html.escape(title)}</i>"
+    )
     footer = f"İlk yorum linki: {html.escape(url)}"
+    if image_url:
+        footer += f'\n🖼️ Görsel: <a href="{html.escape(image_url)}">Haber görselini aç</a>'
 
     if variants.short and variants.long:
         short_esc = html.escape(variants.short)
@@ -149,6 +243,7 @@ async def send_drafts(
             url=article.url,
             source=article.source,
             trend_sources=article.trend_sources,
+            image_url=article.image_url,
         )
         await bot.send_message(
             chat_id=chat_id,
@@ -223,6 +318,154 @@ async def cmd_teknoloji(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def cmd_arac(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings: Settings = _get_services(context)["settings"]
     await _run_manual_scan(update, context, [settings.tools_category], 1)
+
+
+async def cmd_yanit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    raw_input = " ".join(context.args).strip() if context.args else ""
+    if raw_input:
+        if context.user_data is not None:
+            context.user_data.pop("awaiting_mode", None)
+        await _generate_and_send_replies(update, context, raw_input)
+        return
+
+    if context.user_data is not None:
+        context.user_data["awaiting_mode"] = "yanit"
+    await update.message.reply_text(
+        "💬 Yanıt/alıntı üretmek istediğin tweet metnini (veya X linkini) yapıştırıp gönder.\n"
+        "<i>İptal için /iptal</i>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_fikir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    raw_idea = " ".join(context.args).strip() if context.args else ""
+    if raw_idea:
+        if context.user_data is not None:
+            context.user_data.pop("awaiting_mode", None)
+        await _generate_and_send_thought(update, context, raw_idea)
+        return
+
+    if context.user_data is not None:
+        context.user_data["awaiting_mode"] = "fikir"
+    await update.message.reply_text(
+        "💡 Aklındaki ham fikri/gözlemi yaz gönder, doğal X taslaklarına çevireyim.\n"
+        "<i>İptal için /iptal</i>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_iptal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data is not None:
+        context.user_data.pop("awaiting_mode", None)
+    if update.message:
+        await update.message.reply_text("✅ İptal edildi.")
+
+
+async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text or context.user_data is None:
+        return
+    mode = context.user_data.pop("awaiting_mode", None)
+    text = update.message.text.strip()
+    if mode == "yanit":
+        await _generate_and_send_replies(update, context, text)
+    elif mode == "fikir":
+        await _generate_and_send_thought(update, context, text)
+
+
+async def _generate_and_send_thought(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_idea: str,
+) -> None:
+    if not update.message:
+        return
+
+    services = _get_services(context)
+    db: Database = services["db"]
+    llm: LLMService = services["llm"]
+    status_msg = await update.message.reply_text("⏳ Fikir taslakları hazırlanıyor...")
+
+    try:
+        feedback_examples = await db.get_feedback_examples()
+        serialized = await llm.generate_thought(raw_idea, feedback_examples=feedback_examples)
+        now = datetime.now(timezone.utc)
+        synthetic_article = Article(
+            id=f"fikir:{int(now.timestamp() * 1000)}",
+            title=raw_idea[:120],
+            summary=raw_idea[:1200],
+            source="Kişisel",
+            category="fikir",
+            published=now,
+            url="",
+        )
+        draft_id = await db.save_draft(synthetic_article, serialized)
+        formatted = format_thought(raw_idea, serialized)
+        await status_msg.edit_text(
+            text=formatted,
+            parse_mode=ParseMode.HTML,
+            reply_markup=thought_keyboard(draft_id),
+            link_preview_options=_NO_PREVIEW,
+        )
+    except Exception as exc:
+        logger.exception("Fikir üretme hatası")
+        await status_msg.edit_text(f"⚠️ Fikir taslağı üretilemedi: {exc}")
+
+
+async def _generate_and_send_replies(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_input: str,
+) -> None:
+    if not update.message:
+        return
+
+    services = _get_services(context)
+    db: Database = services["db"]
+    llm: LLMService = services["llm"]
+
+    status_msg = await update.message.reply_text("⏳ Yanıt taslakları hazırlanıyor...")
+
+    source_url = ""
+    tweet_text = raw_input.strip()
+    if is_tweet_url(tweet_text):
+        source_url = tweet_text
+        fetched = await fetch_tweet_text_oembed(source_url)
+        if not fetched:
+            await status_msg.edit_text(
+                "⚠️ Tweet linkinden metin alınamadı (korumalı veya erişilemeyen hesap olabilir). "
+                "Tweet metnini kopyalayıp doğrudan yapıştırabilirsin."
+            )
+            return
+        tweet_text = fetched
+
+    try:
+        feedback_examples = await db.get_feedback_examples()
+        pack = await llm.generate_replies(tweet_text, feedback_examples=feedback_examples)
+        now = datetime.now(timezone.utc)
+        synthetic_article = Article(
+            id=f"yanit:{int(now.timestamp() * 1000)}",
+            title=tweet_text[:120],
+            summary=tweet_text[:1200],
+            source="X",
+            category="yanit",
+            published=now,
+            url=source_url,
+        )
+        draft_id = await db.save_draft(synthetic_article, serialize_replies(pack))
+        formatted = format_replies(tweet_text, pack)
+        await status_msg.edit_text(
+            text=formatted,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_keyboard(draft_id),
+            link_preview_options=_NO_PREVIEW,
+        )
+    except Exception as exc:
+        logger.exception("Yanıt üretme hatası")
+        await status_msg.edit_text(f"⚠️ Yanıt üretilemedi: {exc}")
 
 
 async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -319,6 +562,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 title=article.title,
                 tweet_text=new_text,
                 url=article.url,
+                image_url=article.image_url,
             )
             await query.edit_message_text(
                 text=formatted,
@@ -371,6 +615,82 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.answer("Geri bildirim kaldırıldı")
         return
 
+    if data.startswith("ry:"):
+        try:
+            draft_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("Geçersiz taslak.", show_alert=True)
+            return
+
+        draft = await db.get_draft(draft_id)
+        if not draft:
+            await query.answer("Taslak veritabanında bulunamadı.", show_alert=True)
+            return
+
+        await query.answer("Yanıtlar yeniden üretiliyor...")
+        source_tweet = str(draft["original_summary"] or draft["original_title"])
+        try:
+            feedback_examples = await db.get_feedback_examples()
+            pack = await llm.generate_replies(
+                source_tweet,
+                variation=draft["draft_text"],
+                feedback_examples=feedback_examples,
+            )
+            await db.update_draft_text(draft_id, serialize_replies(pack))
+            formatted = format_replies(source_tweet, pack)
+            await query.edit_message_text(
+                text=formatted,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_keyboard(draft_id),
+                link_preview_options=_NO_PREVIEW,
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                logger.warning("Mesaj düzenleme hatası: %s", exc)
+        except Exception as exc:
+            logger.exception("Yanıt yeniden üretme hatası (draft_id=%s)", draft_id)
+            if query.message:
+                await query.message.reply_text(f"⚠️ Yanıtlar yeniden üretilemedi: {exc}")
+        return
+
+    if data.startswith("rf:"):
+        try:
+            draft_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("Geçersiz taslak.", show_alert=True)
+            return
+
+        draft = await db.get_draft(draft_id)
+        if not draft:
+            await query.answer("Taslak veritabanında bulunamadı.", show_alert=True)
+            return
+
+        await query.answer("Fikir yeniden yazılıyor...")
+        raw_idea = str(draft["original_summary"] or draft["original_title"])
+        try:
+            feedback_examples = await db.get_feedback_examples()
+            serialized = await llm.generate_thought(
+                raw_idea,
+                variation=draft["draft_text"],
+                feedback_examples=feedback_examples,
+            )
+            await db.update_draft_text(draft_id, serialized)
+            formatted = format_thought(raw_idea, serialized)
+            await query.edit_message_text(
+                text=formatted,
+                parse_mode=ParseMode.HTML,
+                reply_markup=thought_keyboard(draft_id),
+                link_preview_options=_NO_PREVIEW,
+            )
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                logger.warning("Mesaj düzenleme hatası: %s", exc)
+        except Exception as exc:
+            logger.exception("Fikir yeniden üretme hatası (draft_id=%s)", draft_id)
+            if query.message:
+                await query.message.reply_text(f"⚠️ Fikir yeniden üretilemedi: {exc}")
+        return
+
     if data.startswith("th:"):
         try:
             draft_id = int(data.split(":", 1)[1])
@@ -416,6 +736,7 @@ def _article_from_draft(draft: dict[str, Any]) -> Article:
         category=str(draft["category"]),
         published=datetime.now(timezone.utc),
         url=str(draft["article_url"]),
+        image_url=str(draft.get("image_url") or ""),
     )
 
 
@@ -432,6 +753,10 @@ def register_handlers(app: Application, settings: Settings) -> None:
     app.add_handler(CommandHandler("makro", cmd_makro, filters=user_filter))
     app.add_handler(CommandHandler("teknoloji", cmd_teknoloji, filters=user_filter))
     app.add_handler(CommandHandler("arac", cmd_arac, filters=user_filter))
+    app.add_handler(CommandHandler("yanit", cmd_yanit, filters=user_filter))
+    app.add_handler(CommandHandler("fikir", cmd_fikir, filters=user_filter))
+    app.add_handler(CommandHandler("iptal", cmd_iptal, filters=user_filter))
     app.add_handler(CommandHandler("durum", cmd_durum, filters=user_filter))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & user_filter, on_text_message))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_error_handler(on_error)
